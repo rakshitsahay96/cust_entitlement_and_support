@@ -1,0 +1,17 @@
+account_id,name,support_tier,contract_end,arr_usd
+ACC-001,Northwind Traders,Platinum,2027-01-10,620000
+ACC-002,Contoso Ltd,Platinum,2027-02-20,910000
+ACC-003,Fabrikam Inc,Platinum,2027-02-26,450000
+ACC-004,Adventure Works,Platinum,2027-08-01,380000
+ACC-005,Tailspin Toys,Gold,2027-01-05,210000
+ACC-006,Wingtip Toys,Gold,2027-06-30,150000
+ACC-7,Globex Corporation,Gold,2026-12-01,330000
+ACC-008,Trey Research,Platinum,2026-11-17,290000
+ACC-009,Litware Inc,Silver,2027-03-15,60000
+ACC-010,Proseware,silver,2027-09-30,45000
+ACC-011,Lucerne Publishing,Bronze,2027-05-01,12000
+ACC-012,Coho Winery,Gold,2027-02-10,175000
+ACC-013,Woodgrove Bank,Platinum,2027-12-15,1250000
+ACC-014,"Humongous Insurance, Inc.",Gold,2027-04-20,240000
+ACC-77,Acme Corp,Platinum,2027-01-15,480000
+ACC-015,Broken Row Ltd,Silver,not-a-date,1000

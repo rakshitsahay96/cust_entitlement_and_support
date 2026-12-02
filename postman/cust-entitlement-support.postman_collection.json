@@ -1,0 +1,521 @@
+{
+  "info": {
+    "name": "Customer Entitlement & Support Case API",
+    "description": "Functional and regression checks against a running local stack (`make run`).\n\nSet `token`, `financeToken` and `readonlyToken` in the environment (or pass them to Newman). Mint them with:\n\n    make -s token PERSONA=support\n    make -s token PERSONA=finance\n    make -s token PERSONA=readonly\n\n`make postman` does this automatically.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+  },
+  "item": [
+    {
+      "name": "Health",
+      "request": {
+        "auth": { "type": "noauth" },
+        "method": "GET",
+        "url": "{{baseUrl}}/healthz"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('status is 200', () => pm.response.to.have.status(200));",
+              "pm.test('body reports ok', () => pm.expect(pm.response.json().status).to.eql('ok'));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Customers",
+      "item": [
+        {
+          "name": "Get customer (support: ARR redacted)",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/customers/ACC-077"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('customer identity', () => {",
+                  "  pm.expect(body.id).to.eql('ACC-077');",
+                  "  pm.expect(body.entitlement.support_tier).to.eql('platinum');",
+                  "});",
+                  "pm.test('ARR is redacted without finance:read', () => {",
+                  "  pm.expect(body.entitlement).to.not.have.property('arr_usd');",
+                  "  pm.expect(body.redacted_fields).to.include('entitlement.arr_usd');",
+                  "});",
+                  "pm.test('rate-limit headers present', () => {",
+                  "  pm.expect(pm.response.headers.get('RateLimit-Limit')).to.be.ok;",
+                  "  pm.expect(pm.response.headers.get('X-Correlation-Id')).to.be.ok;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get customer (finance: ARR present)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [{ "key": "token", "value": "{{financeToken}}", "type": "string" }]
+            },
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/customers/ACC-077"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('ARR is disclosed', () => {",
+                  "  pm.expect(body.entitlement.arr_usd).to.eql(480000);",
+                  "  pm.expect(body.redacted_fields).to.eql([]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get customer — unknown",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/customers/ACC-999"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 404 problem', () => {",
+                  "  pm.response.to.have.status(404);",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().type).to.match(/not-found$/);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get customer — unauthenticated",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/customers/ACC-077"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 401 with challenge', () => {",
+                  "  pm.response.to.have.status(401);",
+                  "  pm.expect(pm.response.headers.get('WWW-Authenticate')).to.eql('Bearer');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Cases — search",
+      "item": [
+        {
+          "name": "Sample question (Platinum P1 >48h renewal ≤90d)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const now = new Date();",
+                  "const iso = (d) => d.toISOString().replace(/\\.\\d{3}Z$/, 'Z');",
+                  "const day = (d) => d.toISOString().slice(0, 10);",
+                  "const before = new Date(now.getTime() - 48 * 3600 * 1000);",
+                  "const renewalTo = new Date(now.getTime() + 90 * 86400 * 1000);",
+                  "pm.variables.set('openedBefore', iso(before));",
+                  "pm.variables.set('renewalFrom', day(now));",
+                  "pm.variables.set('renewalTo', day(renewalTo));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const ids = body.data.map(c => c.id).sort();",
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('exactly the five matching cases', () => {",
+                  "  pm.expect(ids).to.eql(['CS-10231','CS-10240','CS-10255','CS-10262','CS-10270']);",
+                  "});",
+                  "pm.test('all are platinum', () => {",
+                  "  body.data.forEach(c => pm.expect(c.customer.support_tier).to.eql('platinum'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/v1/cases?priority=P1&support_tier=platinum&status=open&status=in_progress&status=escalated&opened_before={{openedBefore}}&renewal_from={{renewalFrom}}&renewal_to={{renewalTo}}&sort=opened_at",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "cases"],
+              "query": [
+                { "key": "priority", "value": "P1" },
+                { "key": "support_tier", "value": "platinum" },
+                { "key": "status", "value": "open" },
+                { "key": "status", "value": "in_progress" },
+                { "key": "status", "value": "escalated" },
+                { "key": "opened_before", "value": "{{openedBefore}}" },
+                { "key": "renewal_from", "value": "{{renewalFrom}}" },
+                { "key": "renewal_to", "value": "{{renewalTo}}" },
+                { "key": "sort", "value": "opened_at" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Search — misspelt filter rejected",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/cases?prioritty=P1"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 400 naming the field', () => {",
+                  "  pm.response.to.have.status(400);",
+                  "  const errors = pm.response.json().errors;",
+                  "  pm.expect(errors[0].field).to.eql('query.prioritty');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search — insufficient scope",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [{ "key": "token", "value": "{{readonlyToken}}", "type": "string" }]
+            },
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/cases"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('readonly can search', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Cases — read / write",
+      "item": [
+        {
+          "name": "Get case (capture ETag)",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/v1/cases/{{caseId}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('ETag is present', () => {",
+                  "  const etag = pm.response.headers.get('ETag');",
+                  "  pm.expect(etag).to.match(/^\".+\"$/);",
+                  "  pm.environment.set('etag', etag);",
+                  "});",
+                  "pm.test('body has comments', () => {",
+                  "  pm.expect(pm.response.json()).to.have.property('comments');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get case — If-None-Match",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "If-None-Match", "value": "{{etag}}" }],
+            "url": "{{baseUrl}}/v1/cases/{{caseId}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 304', () => pm.response.to.have.status(304));",
+                  "pm.test('body is empty', () => pm.expect(pm.response.text()).to.eql(''));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Add comment",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.environment.set('idempotencyKey', 'postman-' + Date.now() + '-' + Math.random().toString(36).slice(2));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.test('Location points at the case', () => {",
+                  "  pm.expect(pm.response.headers.get('Location')).to.eql('/v1/cases/' + pm.environment.get('caseId'));",
+                  "});",
+                  "pm.test('author is the token subject', () => pm.expect(body.author).to.eql('jdoe'));",
+                  "pm.environment.set('commentBody', body.body);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{idempotencyKey}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"body\": \"Postman regression comment.\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/cases/{{caseId}}/comments"
+          }
+        },
+        {
+          "name": "Add comment — replay",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{idempotencyKey}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"body\": \"Postman regression comment.\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/cases/{{caseId}}/comments"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201 replayed', () => {",
+                  "  pm.response.to.have.status(201);",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.eql('true');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Add comment — insufficient scope",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [{ "key": "token", "value": "{{readonlyToken}}", "type": "string" }]
+            },
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "readonly-denied-0001" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"body\": \"should be refused\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/cases/{{caseId}}/comments"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 403 with required_scopes', () => {",
+                  "  pm.response.to.have.status(403);",
+                  "  pm.expect(pm.response.json().required_scopes).to.eql(['cases:write']);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Escalate case",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const res = pm.sendRequest({",
+                  "  url: pm.environment.get('baseUrl') + '/v1/cases/' + pm.environment.get('caseId'),",
+                  "  header: { Authorization: 'Bearer ' + pm.environment.get('token') }",
+                  "}, (err, response) => {",
+                  "  pm.environment.set('etag', response.headers.get('ETag'));",
+                  "  pm.environment.set('idempotencyKey', 'esc-' + Date.now());",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('case is escalated', () => {",
+                  "  pm.expect(body.status).to.eql('escalated');",
+                  "  pm.expect(body.escalation.reason_code).to.eql('sla_breach');",
+                  "  pm.expect(pm.response.headers.get('ETag')).to.be.ok;",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{idempotencyKey}}" },
+              { "key": "If-Match", "value": "{{etag}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason_code\": \"sla_breach\",\n  \"justification\": \"Open beyond the agreed response time.\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/cases/{{caseId}}/escalate"
+          }
+        },
+        {
+          "name": "Escalate — already escalated is 409",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const res = pm.sendRequest({",
+                  "  url: pm.environment.get('baseUrl') + '/v1/cases/' + pm.environment.get('caseId'),",
+                  "  header: { Authorization: 'Bearer ' + pm.environment.get('token') }",
+                  "}, (err, response) => {",
+                  "  pm.environment.set('etag', response.headers.get('ETag'));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 409 case-not-escalatable', () => {",
+                  "  pm.response.to.have.status(409);",
+                  "  pm.expect(pm.response.json().type).to.match(/case-not-escalatable$/);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "esc-again-{{$timestamp}}" },
+              { "key": "If-Match", "value": "{{etag}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason_code\": \"sla_breach\",\n  \"justification\": \"Open beyond the agreed response time.\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/cases/{{caseId}}/escalate"
+          }
+        },
+        {
+          "name": "Escalate — missing If-Match is 428",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "esc-no-match-{{$timestamp}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason_code\": \"sla_breach\",\n  \"justification\": \"Open beyond the agreed response time.\"\n}"
+            },
+            "url": "{{baseUrl}}/v1/cases/CS-10263/escalate"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 428', () => {",
+                  "  pm.response.to.have.status(428);",
+                  "  pm.expect(pm.response.json().type).to.match(/precondition-required$/);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

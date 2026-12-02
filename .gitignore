@@ -1,0 +1,27 @@
+# Secrets: never commit. .env.example lists the variable names.
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# Local data stores (SQLite files, audit logs)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# OS and editor
+.DS_Store
+.idea/
+.vscode/

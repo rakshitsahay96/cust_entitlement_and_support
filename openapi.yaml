@@ -1,0 +1,1240 @@
+openapi: 3.1.0
+info:
+  title: Customer Entitlement & Support Case API
+  version: 1.0.0
+  summary: One API in front of the case system, the entitlement system and the usage warehouse.
+  description: |
+    Internal platform API for Support, Finance and Customer Success. It is consumed by
+    traditional clients (applications, iPaaS workflows) and by AI agents through an MCP
+    server. This file is the source of truth: the implementation is tested against it.
+
+    ## Resource model
+
+    | Resource | Owned by | Exposed as |
+    |---|---|---|
+    | Customer | Entitlement system + usage warehouse | **Aggregated** read model: entitlement and a usage summary in one call |
+    | Case | Case system | Pass-through with a **normalised** shape, enriched with the customer's tier and renewal date |
+    | Comment | Case system | Sub-resource of a case |
+    | Escalation | Case system | A **state transition**, modelled as an action sub-resource (`POST .../escalate`) |
+
+    Aggregate when consumers always need the data together and the join is expensive or
+    error-prone to do client-side (customer view; tier and renewal on a case). Do not
+    aggregate, and do not expose the upstream systems directly, when that would leak their
+    quirks: upstream field names, ID formats and status spellings never appear here.
+
+    Conventions: JSON fields and query parameters are `snake_case`. Timestamps are RFC 3339
+    in UTC. Dates are `YYYY-MM-DD`. Enum values are lower case, except priorities (`P1`..`P4`).
+
+    ## Errors
+
+    Every error is `application/problem+json` (RFC 9457). `type` is a stable URI that
+    clients branch on; `title` is fixed per type; `detail` is for humans and may change.
+    Every problem carries the `correlation_id` that also appears in the `X-Correlation-Id`
+    response header and in the server logs.
+
+    ## Versioning and deprecation
+
+    * The major version is in the path (`/v1`). Within a major version changes are additive
+      only: new optional fields, parameters, enum values on *responses*, and endpoints.
+      Clients must ignore fields they do not know.
+    * A breaking change means a new major version. The old one keeps running for at least
+      12 months after the new one is generally available.
+    * A deprecated operation or field is marked `deprecated: true` here and its responses
+      carry `Deprecation` (RFC 9745) and `Sunset` (RFC 8594) headers. The audit log
+      records the calling client, which is how remaining consumers are found and contacted.
+
+    ## Authentication and authorisation
+
+    OAuth 2.0 bearer tokens (JWT) issued by the company OIDC provider. Authorisation is
+    by scope, at three levels:
+
+    * **Operation**: each operation lists the scope it needs.
+    * **Field**: `entitlement.arr_usd` is returned only to tokens with `finance:read`.
+      Without it the field is omitted and named in `redacted_fields`, so a client can tell
+      "withheld" from "absent".
+    * **Delegation**: an AI agent calls with a token issued *for the user* that carries
+      an `act` claim naming the agent (RFC 8693). The agent gets the user's scopes and no
+      more. Agent tokens have a lower rate limit.
+
+    ## Safe writes
+
+    * `Idempotency-Key` is required on every `POST`. Retrying with the same key and the
+      same request returns the original response and does not repeat the write.
+    * Escalation requires `If-Match` with the case's current `ETag`, so a decision made on
+      stale data is rejected (`412`) instead of overwriting someone else's change.
+
+    ## Security and governance
+
+    * Every request is written to an append-only audit log: who (user, agent, client),
+      what, which resource, and the outcome. Request bodies are not logged.
+    * Responses are `Cache-Control: no-store`.
+    * Page size, request body size and text field lengths are capped.
+    * Webhook payloads are deliberately thin: identifiers and enums only, no free text and
+      no commercial data. Receivers fetch detail through this API with their own scopes.
+    * Rate limits are per caller and reported in `RateLimit-*` headers.
+
+    ## Why REST, and where GraphQL or gRPC would fit better
+
+    REST fits because the consumers are heterogeneous and mostly not written by us: iPaaS
+    connectors, workflow tools and an MCP server all speak HTTP+JSON natively; the resources
+    are few and stable; HTTP already gives us the semantics we need (status codes,
+    conditional requests, caching controls, idempotent retries), and OpenAPI gives every
+    consumer a contract and generated clients.
+
+    * **GraphQL** would be better if many different UIs each needed a different slice of
+      customer, case and usage data and we were shipping endpoints per screen. The costs
+      are per-field authorisation and query-cost limiting, which are harder to govern than
+      a fixed set of operations, and little native support in iPaaS tools.
+    * **gRPC** would be better for high-volume, low-latency service-to-service calls
+      inside the platform (for example this API to a future entitlement cache service), or
+      for streaming. It is a poor fit at this edge: browsers and iPaaS tools need a proxy,
+      and payloads are not human-readable when debugging an integration.
+  contact:
+    name: API Platform team
+    email: api-platform@example.com
+
+servers:
+  - url: http://127.0.0.1:8000
+    description: Local development
+
+tags:
+  - name: Customers
+    description: Aggregated customer view.
+  - name: Cases
+    description: Support cases, comments and escalation.
+
+security:
+  - oauth2: []
+
+paths:
+  /v1/customers/{customer_id}:
+    get:
+      tags: [Customers]
+      operationId: getCustomer
+      summary: Get a customer's entitlement and usage summary
+      description: |
+        Aggregates the entitlement system and the usage warehouse.
+
+        **Partial failure.** Entitlement data is the core of this resource. If the usage
+        warehouse is unavailable the call still succeeds with `usage: null`,
+        `degraded: true` and a reason. If the entitlement system is unavailable the last
+        good copy is served and marked `entitlement_stale`; only when there is no copy at
+        all does the call fail with `503`.
+
+        **Field-level authorisation.** `entitlement.arr_usd` requires `finance:read`.
+      security:
+        - oauth2: [customers:read]
+      parameters:
+        - $ref: '#/components/parameters/CustomerId'
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: The customer.
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+            RateLimit-Limit: { $ref: '#/components/headers/RateLimit-Limit' }
+            RateLimit-Remaining: { $ref: '#/components/headers/RateLimit-Remaining' }
+            RateLimit-Reset: { $ref: '#/components/headers/RateLimit-Reset' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Customer' }
+              examples:
+                finance:
+                  summary: Caller has finance:read
+                  value:
+                    id: ACC-007
+                    name: Globex Corporation
+                    entitlement:
+                      support_tier: platinum
+                      renewal_date: '2027-01-15'
+                      days_to_renewal: 49
+                      arr_usd: 330000
+                      as_of: '2026-11-27T12:00:00Z'
+                    usage:
+                      month: '2026-10'
+                      protected_tb: 425.1
+                      api_calls: 1287004
+                      active_users: 91
+                      api_calls_change_pct: 7.0
+                      active_users_change_pct: 4.6
+                    degraded: false
+                    degraded_reasons: []
+                    redacted_fields: []
+                degraded_without_finance:
+                  summary: Usage warehouse down; caller lacks finance:read
+                  value:
+                    id: ACC-007
+                    name: Globex Corporation
+                    entitlement:
+                      support_tier: platinum
+                      renewal_date: '2027-01-15'
+                      days_to_renewal: 49
+                      as_of: '2026-11-27T12:00:00Z'
+                    usage: null
+                    degraded: true
+                    degraded_reasons: [usage_unavailable]
+                    redacted_fields: [entitlement.arr_usd]
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+        '503': { $ref: '#/components/responses/UpstreamUnavailable' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+
+  /v1/cases:
+    get:
+      tags: [Cases]
+      operationId: listCases
+      summary: Search cases
+      description: |
+        Filters combine with AND; several values for one filter combine with OR. Each case
+        is enriched with its customer's name, tier and renewal date, so questions that span
+        the case system and the entitlement system ("P1 cases for Platinum customers
+        renewing soon") are one call, not a client-side join.
+
+        Time filters are absolute instants and dates, not "last N hours", so that every
+        page of one search is evaluated against the same cut-off.
+
+        **Pagination** is by opaque cursor. Pass `page.next_cursor` back as `cursor` with
+        the same filters and sort; a cursor used with different filters is rejected.
+
+        **Partial failure.** If entitlement data is unavailable, cases are returned with
+        `customer: null` and `degraded: true`, unless the request filters on
+        `support_tier`, `renewal_from` or `renewal_to`, in which case it fails with `503`
+        because the filter cannot be evaluated.
+      security:
+        - oauth2: [cases:read]
+      parameters:
+        - name: status
+          in: query
+          description: Include cases in any of these statuses. Repeat the parameter for several values.
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/CaseStatus' }
+            maxItems: 5
+            uniqueItems: true
+          style: form
+          explode: true
+        - name: priority
+          in: query
+          description: Include cases with any of these priorities.
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/Priority' }
+            maxItems: 4
+            uniqueItems: true
+          style: form
+          explode: true
+        - name: account_id
+          in: query
+          description: Only cases for this customer.
+          schema: { $ref: '#/components/schemas/CustomerId' }
+        - name: support_tier
+          in: query
+          description: Only cases whose customer is on any of these support tiers.
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/SupportTier' }
+            maxItems: 4
+            uniqueItems: true
+          style: form
+          explode: true
+        - name: opened_before
+          in: query
+          description: Only cases opened strictly before this instant.
+          schema: { type: string, format: date-time }
+          example: '2026-11-25T12:00:00Z'
+        - name: opened_after
+          in: query
+          description: Only cases opened strictly after this instant.
+          schema: { type: string, format: date-time }
+        - name: renewal_from
+          in: query
+          description: Only cases whose customer's renewal date is on or after this date.
+          schema: { type: string, format: date }
+        - name: renewal_to
+          in: query
+          description: Only cases whose customer's renewal date is on or before this date.
+          schema: { type: string, format: date }
+        - name: sort
+          in: query
+          description: |
+            Sort order. A leading `-` means descending. `priority` puts P1 first; ties are
+            broken by oldest first. All orders are finally tie-broken by case ID.
+          schema:
+            type: string
+            enum: [opened_at, -opened_at, priority, -priority]
+            default: -opened_at
+        - name: limit
+          in: query
+          description: Maximum number of cases to return.
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: cursor
+          in: query
+          description: Opaque cursor from `page.next_cursor` of the previous page.
+          schema: { type: string, maxLength: 512 }
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: One page of matching cases.
+          headers:
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+            RateLimit-Limit: { $ref: '#/components/headers/RateLimit-Limit' }
+            RateLimit-Remaining: { $ref: '#/components/headers/RateLimit-Remaining' }
+            RateLimit-Reset: { $ref: '#/components/headers/RateLimit-Reset' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaseList' }
+              examples:
+                page:
+                  summary: First page of open P1 cases
+                  value:
+                    data:
+                      - id: CS-10231
+                        account_id: ACC-007
+                        subject: Backup failing on node 3
+                        priority: P1
+                        status: open
+                        opened_at: '2026-10-24T08:12:00Z'
+                        comment_count: 2
+                        customer:
+                          name: Globex Corporation
+                          support_tier: platinum
+                          renewal_date: '2027-01-15'
+                    page:
+                      limit: 1
+                      next_cursor: eyJrIjpbIjIwMjYtMTAtMjRUMDg6MTI6MDBaIl0sImlkIjoiQ1MtMTAyMzEiLCJmIjoiM2Y5YSJ9
+                    degraded: false
+                    degraded_reasons: []
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+        '503': { $ref: '#/components/responses/UpstreamUnavailable' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+
+  /v1/cases/{case_id}:
+    get:
+      tags: [Cases]
+      operationId: getCase
+      summary: Get one case with its comments
+      description: |
+        Returns the case and its `ETag`. Send that value as `If-Match` when escalating.
+        Supports `If-None-Match` for cheap polling.
+      security:
+        - oauth2: [cases:read]
+      parameters:
+        - $ref: '#/components/parameters/CaseId'
+        - name: If-None-Match
+          in: header
+          description: An `ETag` from an earlier response. If the case is unchanged the response is `304`.
+          schema: { type: string }
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: The case.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+            RateLimit-Limit: { $ref: '#/components/headers/RateLimit-Limit' }
+            RateLimit-Remaining: { $ref: '#/components/headers/RateLimit-Remaining' }
+            RateLimit-Reset: { $ref: '#/components/headers/RateLimit-Reset' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Case' }
+              examples:
+                open:
+                  $ref: '#/components/examples/OpenCase'
+        '304':
+          description: Not modified. The case still matches `If-None-Match`.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+        '503': { $ref: '#/components/responses/UpstreamUnavailable' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+
+  /v1/cases/{case_id}/comments:
+    post:
+      tags: [Cases]
+      operationId: addCaseComment
+      summary: Add a comment to a case
+      description: |
+        The author is the authenticated user (the token subject); it cannot be set by the
+        caller.
+
+        **Idempotent.** `Idempotency-Key` is required. Keys are scoped to the caller and
+        kept for 24 hours.
+
+        | Situation | Result |
+        |---|---|
+        | First request with a key | The comment is created: `201` |
+        | Same key, same request | The stored `201` is returned with `Idempotency-Replayed: true`; nothing is created |
+        | Same key, different request | `422` `idempotency-key-reused` |
+        | Same key while the first request is still running | `409` `idempotency-key-in-use` |
+
+        Failed requests (4xx other than the above, and 5xx) are not stored, so the same
+        key can be retried.
+      security:
+        - oauth2: [cases:write]
+      parameters:
+        - $ref: '#/components/parameters/CaseId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewComment' }
+            examples:
+              comment:
+                value: { body: Customer confirmed the workaround is holding. }
+      responses:
+        '201':
+          description: The comment was created, or an earlier identical request is being replayed.
+          headers:
+            Location:
+              description: URL of the case the comment belongs to.
+              schema: { type: string, format: uri-reference }
+            Idempotency-Replayed: { $ref: '#/components/headers/Idempotency-Replayed' }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+            RateLimit-Limit: { $ref: '#/components/headers/RateLimit-Limit' }
+            RateLimit-Remaining: { $ref: '#/components/headers/RateLimit-Remaining' }
+            RateLimit-Reset: { $ref: '#/components/headers/RateLimit-Reset' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Comment' }
+              examples:
+                created:
+                  value:
+                    id: CM-00012
+                    author: jdoe
+                    body: Customer confirmed the workaround is holding.
+                    created_at: '2026-11-27T12:00:00Z'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+        '503': { $ref: '#/components/responses/UpstreamUnavailable' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+
+  /v1/cases/{case_id}/escalate:
+    post:
+      tags: [Cases]
+      operationId: escalateCase
+      summary: Escalate a case
+      description: |
+        Moves the case to `escalated` and emits a `case.escalated` event to webhook
+        subscribers. Modelled as an action because it is a guarded state transition with
+        side effects, not a field update.
+
+        **Business rules**, checked in this order:
+
+        1. The case must be `open` or `in_progress`. A `resolved`, `closed` or already
+           `escalated` case is refused with `409` `case-not-escalatable`.
+        2. The customer's entitlement must allow it, otherwise `422`
+           `escalation-not-permitted`:
+
+           | Priority | Tiers that may escalate |
+           |---|---|
+           | P1, P2 | all |
+           | P3 | platinum, gold |
+           | P4 | none |
+
+        **Optimistic concurrency.** `If-Match` is required and must equal the case's
+        current `ETag` (from `GET /v1/cases/{case_id}`). Missing: `428`. Stale: `412`;
+        fetch the case again, re-check that escalation is still right, and retry.
+
+        **Idempotent**, with the same rules as adding a comment.
+      security:
+        - oauth2: [cases:escalate]
+      parameters:
+        - $ref: '#/components/parameters/CaseId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: If-Match
+          in: header
+          required: true
+          description: The `ETag` of the case as last read by the caller.
+          schema: { type: string }
+          example: '"7f1c2a9b0d3e4f56"'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EscalationRequest' }
+            examples:
+              sla:
+                value:
+                  reason_code: sla_breach
+                  justification: P1 open for more than 48 hours with no workaround.
+      responses:
+        '200':
+          description: The case after escalation, with its new `ETag`.
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            Idempotency-Replayed: { $ref: '#/components/headers/Idempotency-Replayed' }
+            X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+            RateLimit-Limit: { $ref: '#/components/headers/RateLimit-Limit' }
+            RateLimit-Remaining: { $ref: '#/components/headers/RateLimit-Remaining' }
+            RateLimit-Reset: { $ref: '#/components/headers/RateLimit-Reset' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Case' }
+              examples:
+                escalated:
+                  $ref: '#/components/examples/EscalatedCase'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/InsufficientScope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/UpstreamError' }
+        '503': { $ref: '#/components/responses/UpstreamUnavailable' }
+        '504': { $ref: '#/components/responses/UpstreamTimeout' }
+
+webhooks:
+  case.escalated:
+    post:
+      tags: [Cases]
+      operationId: onCaseEscalated
+      summary: A case was escalated
+      description: |
+        Sent to each active subscription when a case is escalated through this API.
+
+        **Verifying the signature.** Every delivery carries three headers. To verify:
+
+        1. Reject the request if `webhook-timestamp` is more than 5 minutes from your
+           clock. This bounds replay of a captured request.
+        2. Compute `HMAC-SHA256(secret, "{webhook-id}.{webhook-timestamp}.{raw body}")`
+           over the **raw request bytes**, before any JSON parsing, and base64-encode it.
+        3. Compare, in constant time, with each space-separated `v1,<signature>` value in
+           `webhook-signature`. Several values are present while a secret is being rotated.
+
+        **Delivery semantics.** At least once, and not ordered. Deduplicate on `webhook-id`,
+        which is stable across retries of the same event. Any `2xx` acknowledges the
+        delivery. Anything else, or no answer within 5 seconds, is retried with exponential
+        backoff up to 5 attempts, after which the delivery is marked failed and kept for
+        inspection.
+
+        **Payload.** Identifiers and enums only. The free-text justification is not
+        included, because it is user-entered text that may contain personal data. Fetch the
+        case through the API if you need more.
+      security: []
+      parameters:
+        - name: webhook-id
+          in: header
+          required: true
+          description: Unique ID of the event. The same value as `id` in the body.
+          schema: { type: string }
+          example: evt_8c1f0e6a2b7d4f3c9a5e1d2c3b4a5f60
+        - name: webhook-timestamp
+          in: header
+          required: true
+          description: Unix time in seconds at which this delivery attempt was signed.
+          schema: { type: integer }
+          example: 1795867200
+        - name: webhook-signature
+          in: header
+          required: true
+          description: One or more space-separated signatures, each `v1,<base64 HMAC-SHA256>`.
+          schema: { type: string }
+          example: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaseEscalatedEvent' }
+            examples:
+              event:
+                value:
+                  id: evt_8c1f0e6a2b7d4f3c9a5e1d2c3b4a5f60
+                  type: case.escalated
+                  api_version: v1
+                  occurred_at: '2026-11-27T12:00:00Z'
+                  data:
+                    case_id: CS-10262
+                    account_id: ACC-002
+                    priority: P1
+                    status: escalated
+                    escalated_at: '2026-11-27T12:00:00Z'
+                    escalated_by: jdoe
+                    reason_code: sla_breach
+      responses:
+        '2XX':
+          description: Acknowledged. The delivery will not be retried.
+
+components:
+  securitySchemes:
+    oauth2:
+      type: oauth2
+      description: |
+        Access tokens are JWTs from the company OIDC provider. User-facing clients and AI
+        agents acting for a user use the authorisation code flow; unattended integrations
+        (iPaaS) use client credentials with only the scopes they need.
+      flows:
+        authorizationCode:
+          authorizationUrl: https://idp.example.com/oauth2/authorize
+          tokenUrl: https://idp.example.com/oauth2/token
+          scopes: &scopes
+            customers:read: Read customers, their entitlement and usage summary.
+            finance:read: See commercial fields (ARR). Granted to Finance only.
+            cases:read: Search and read cases and comments.
+            cases:write: Add comments to cases.
+            cases:escalate: Escalate cases.
+        clientCredentials:
+          tokenUrl: https://idp.example.com/oauth2/token
+          scopes: *scopes
+
+  parameters:
+    CustomerId:
+      name: customer_id
+      in: path
+      required: true
+      description: Customer account ID.
+      schema: { $ref: '#/components/schemas/CustomerId' }
+    CaseId:
+      name: case_id
+      in: path
+      required: true
+      description: Case ID.
+      schema: { $ref: '#/components/schemas/CaseId' }
+    CorrelationId:
+      name: X-Correlation-Id
+      in: header
+      description: |
+        Caller-supplied ID used to trace one request across systems. It is echoed in the
+        response, written to logs and the audit trail, and passed to the upstream systems.
+        One is generated when absent or malformed.
+      schema: { type: string, pattern: '^[A-Za-z0-9._-]{8,64}$' }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: A unique value chosen by the client for this logical write. A UUID is recommended.
+      schema: { type: string, pattern: '^[A-Za-z0-9._:-]{8,128}$' }
+      example: 2f1c7a52-9c0b-4d0e-8a57-1b3e5c7d9f10
+
+  headers:
+    X-Correlation-Id:
+      description: The correlation ID of this request.
+      schema: { type: string }
+    ETag:
+      description: Opaque version of the case. Changes whenever the case changes.
+      schema: { type: string }
+      example: '"7f1c2a9b0d3e4f56"'
+    Idempotency-Replayed:
+      description: Present and `true` when the response is a stored one being returned for a repeated key.
+      schema: { type: string, enum: ['true'] }
+    RateLimit-Limit:
+      description: Requests allowed for this caller in the current window.
+      schema: { type: integer }
+    RateLimit-Remaining:
+      description: Requests left in the current window.
+      schema: { type: integer }
+    RateLimit-Reset:
+      description: Seconds until the window resets.
+      schema: { type: integer }
+    Retry-After:
+      description: Seconds to wait before retrying.
+      schema: { type: integer }
+    WWW-Authenticate:
+      description: The authentication challenge, for example `Bearer error="invalid_token"`.
+      schema: { type: string }
+    Deprecation:
+      description: Sent by deprecated operations. The time the deprecation took effect (RFC 9745).
+      schema: { type: string }
+      example: '@1798761600'
+    Sunset:
+      description: Sent by deprecated operations. The time after which the operation may stop working (RFC 8594).
+      schema: { type: string }
+      example: Sat, 01 Jan 2028 00:00:00 GMT
+
+  schemas:
+    CustomerId:
+      type: string
+      pattern: '^ACC-\d{3,6}$'
+      description: Canonical account ID, zero-padded to at least three digits.
+      examples: [ACC-007]
+    CaseId:
+      type: string
+      pattern: '^CS-\d{1,10}$'
+      examples: [CS-10231]
+    SupportTier:
+      type: string
+      enum: [platinum, gold, silver, bronze]
+    Priority:
+      type: string
+      enum: [P1, P2, P3, P4]
+      description: P1 is the most urgent.
+    CaseStatus:
+      type: string
+      enum: [open, in_progress, escalated, resolved, closed]
+      description: |
+        `open`, `in_progress` and `escalated` are unresolved. `open` means not yet picked up.
+    EscalationReason:
+      type: string
+      enum: [sla_breach, business_impact, customer_request, executive_request, security_incident]
+    DegradedReason:
+      type: string
+      enum: [usage_unavailable, entitlement_stale, entitlement_unavailable]
+      description: |
+        * `usage_unavailable`: the usage warehouse could not be reached; `usage` is null.
+        * `entitlement_stale`: the entitlement system could not be reached; the last good copy was used.
+        * `entitlement_unavailable`: no entitlement data at all; `customer` is null on cases.
+
+    Customer:
+      type: object
+      required: [id, name, entitlement, usage, degraded, degraded_reasons, redacted_fields]
+      properties:
+        id: { $ref: '#/components/schemas/CustomerId' }
+        name: { type: string }
+        entitlement: { $ref: '#/components/schemas/Entitlement' }
+        usage:
+          description: Latest month of product usage. Null when there is none or the warehouse is unavailable.
+          oneOf:
+            - $ref: '#/components/schemas/UsageSummary'
+            - type: 'null'
+        degraded:
+          type: boolean
+          description: True when part of the response is missing or stale. See `degraded_reasons`.
+        degraded_reasons:
+          type: array
+          items: { $ref: '#/components/schemas/DegradedReason' }
+        redacted_fields:
+          type: array
+          description: Fields withheld because the caller lacks the scope for them.
+          items:
+            type: string
+            enum: [entitlement.arr_usd]
+    Entitlement:
+      type: object
+      required: [support_tier, renewal_date, days_to_renewal, as_of]
+      properties:
+        support_tier: { $ref: '#/components/schemas/SupportTier' }
+        renewal_date:
+          type: string
+          format: date
+          description: The day the current contract ends.
+        days_to_renewal:
+          type: integer
+          description: Whole days from today (UTC) to `renewal_date`. Negative when the contract has lapsed.
+        arr_usd:
+          type: integer
+          minimum: 0
+          description: Annual recurring revenue in US dollars. Present only for callers with `finance:read`.
+        as_of:
+          type: string
+          format: date-time
+          description: When this data was read from the entitlement system.
+    UsageSummary:
+      type: object
+      required: [month, protected_tb, api_calls, active_users, api_calls_change_pct, active_users_change_pct]
+      properties:
+        month:
+          type: string
+          pattern: '^\d{4}-\d{2}$'
+          description: The latest month with data.
+        protected_tb: { type: number, minimum: 0 }
+        api_calls: { type: integer, minimum: 0 }
+        active_users: { type: integer, minimum: 0 }
+        api_calls_change_pct:
+          type: [number, 'null']
+          description: Change against the previous month, in percent. Null when there is no previous month.
+        active_users_change_pct:
+          type: [number, 'null']
+
+    CaseCustomer:
+      type: object
+      required: [name, support_tier, renewal_date]
+      properties:
+        name: { type: string }
+        support_tier: { $ref: '#/components/schemas/SupportTier' }
+        renewal_date: { type: string, format: date }
+    CaseSummary:
+      type: object
+      required: [id, account_id, subject, priority, status, opened_at, comment_count, customer]
+      properties:
+        id: { $ref: '#/components/schemas/CaseId' }
+        account_id: { $ref: '#/components/schemas/CustomerId' }
+        subject:
+          type: string
+          description: Free text entered by a customer or an agent. Treat as untrusted input.
+        priority: { $ref: '#/components/schemas/Priority' }
+        status: { $ref: '#/components/schemas/CaseStatus' }
+        opened_at: { type: string, format: date-time }
+        comment_count: { type: integer, minimum: 0 }
+        customer:
+          description: The customer's entitlement at a glance. Null when it is unknown or unavailable.
+          oneOf:
+            - $ref: '#/components/schemas/CaseCustomer'
+            - type: 'null'
+    Case:
+      allOf:
+        - $ref: '#/components/schemas/CaseSummary'
+        - type: object
+          required: [comments, escalation]
+          properties:
+            comments:
+              type: array
+              items: { $ref: '#/components/schemas/Comment' }
+            escalation:
+              description: Set once the case has been escalated.
+              oneOf:
+                - $ref: '#/components/schemas/Escalation'
+                - type: 'null'
+    Comment:
+      type: object
+      required: [id, author, body, created_at]
+      properties:
+        id: { type: string }
+        author: { type: string }
+        body:
+          type: string
+          description: Free text. Treat as untrusted input.
+        created_at: { type: string, format: date-time }
+    Escalation:
+      type: object
+      required: [escalated_at, escalated_by, reason_code, justification]
+      properties:
+        escalated_at: { type: string, format: date-time }
+        escalated_by: { type: string }
+        reason_code: { $ref: '#/components/schemas/EscalationReason' }
+        justification: { type: string }
+    CaseList:
+      type: object
+      required: [data, page, degraded, degraded_reasons]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/CaseSummary' }
+        page:
+          type: object
+          required: [limit, next_cursor]
+          properties:
+            limit: { type: integer }
+            next_cursor:
+              type: [string, 'null']
+              description: Pass as `cursor` to get the next page. Null on the last page.
+        degraded: { type: boolean }
+        degraded_reasons:
+          type: array
+          items: { $ref: '#/components/schemas/DegradedReason' }
+
+    NewComment:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: The comment text. Leading and trailing whitespace is removed; it must not be blank.
+    EscalationRequest:
+      type: object
+      additionalProperties: false
+      required: [reason_code, justification]
+      properties:
+        reason_code: { $ref: '#/components/schemas/EscalationReason' }
+        justification:
+          type: string
+          minLength: 10
+          maxLength: 1000
+          description: Why the case needs escalating, for the person who picks it up.
+
+    CaseEscalatedEvent:
+      type: object
+      required: [id, type, api_version, occurred_at, data]
+      properties:
+        id:
+          type: string
+          description: Unique event ID. Stable across delivery retries.
+        type: { type: string, const: case.escalated }
+        api_version: { type: string, const: v1 }
+        occurred_at: { type: string, format: date-time }
+        data:
+          type: object
+          required: [case_id, account_id, priority, status, escalated_at, escalated_by, reason_code]
+          properties:
+            case_id: { $ref: '#/components/schemas/CaseId' }
+            account_id: { $ref: '#/components/schemas/CustomerId' }
+            priority: { $ref: '#/components/schemas/Priority' }
+            status: { type: string, const: escalated }
+            escalated_at: { type: string, format: date-time }
+            escalated_by: { type: string }
+            reason_code: { $ref: '#/components/schemas/EscalationReason' }
+
+    Problem:
+      type: object
+      description: RFC 9457 problem details, with extension members.
+      required: [type, title, status, correlation_id]
+      properties:
+        type:
+          type: string
+          format: uri
+          description: Stable identifier of the problem type. Branch on this, not on `title` or `detail`.
+        title:
+          type: string
+          description: Short summary, the same for every occurrence of the type.
+        status: { type: integer }
+        detail:
+          type: string
+          description: Explanation of this occurrence, for humans.
+        instance:
+          type: string
+          description: The request path the problem occurred on.
+        correlation_id: { type: string }
+        errors:
+          type: array
+          description: Present on validation errors. One entry per invalid input.
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field:
+                type: string
+                description: Where the input is, as `path.<name>`, `query.<name>`, `header.<name>` or `body.<name>`.
+              message: { type: string }
+        required_scopes:
+          type: array
+          description: Present on `insufficient-scope`. The scopes the operation needs.
+          items: { type: string }
+        retry_after_seconds:
+          type: integer
+          description: Present when retrying later is expected to work.
+        upstream:
+          type: string
+          enum: [case_system, entitlement_system, usage_warehouse]
+          description: Present on upstream failures. The system that failed.
+
+  examples:
+    OpenCase:
+      summary: An open case
+      value:
+        id: CS-10231
+        account_id: ACC-007
+        subject: Backup failing on node 3
+        priority: P1
+        status: open
+        opened_at: '2026-10-24T08:12:00Z'
+        comment_count: 1
+        customer:
+          name: Globex Corporation
+          support_tier: platinum
+          renewal_date: '2027-01-15'
+        comments:
+          - id: CM-00001
+            author: jdoe
+            body: Investigating
+            created_at: '2026-10-24T09:00:00Z'
+        escalation: null
+    EscalatedCase:
+      summary: A case after escalation
+      value:
+        id: CS-10262
+        account_id: ACC-002
+        subject: Immutable snapshot verification failing
+        priority: P1
+        status: escalated
+        opened_at: '2026-11-25T11:00:00Z'
+        comment_count: 0
+        customer:
+          name: Contoso Ltd
+          support_tier: platinum
+          renewal_date: '2027-02-20'
+        comments: []
+        escalation:
+          escalated_at: '2026-11-27T12:00:00Z'
+          escalated_by: jdoe
+          reason_code: sla_breach
+          justification: P1 open for more than 48 hours with no workaround.
+
+  responses:
+    ValidationError:
+      description: The request is malformed. `errors` lists each invalid input.
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            invalid_parameter:
+              value:
+                type: https://problems.support-platform.example/validation-error
+                title: Request validation failed
+                status: 400
+                detail: 1 input is invalid.
+                instance: /v1/cases
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+                errors:
+                  - field: query.limit
+                    message: Input should be less than or equal to 100
+    Unauthenticated:
+      description: The bearer token is missing, malformed, expired or not meant for this API.
+      headers:
+        WWW-Authenticate: { $ref: '#/components/headers/WWW-Authenticate' }
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            expired:
+              value:
+                type: https://problems.support-platform.example/unauthenticated
+                title: Authentication required
+                status: 401
+                detail: The access token has expired.
+                instance: /v1/cases
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+    InsufficientScope:
+      description: The token is valid but lacks a scope this operation needs.
+      headers:
+        WWW-Authenticate: { $ref: '#/components/headers/WWW-Authenticate' }
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            missing_scope:
+              value:
+                type: https://problems.support-platform.example/insufficient-scope
+                title: Insufficient scope
+                status: 403
+                detail: This operation requires the scope cases:escalate.
+                instance: /v1/cases/CS-10262/escalate
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+                required_scopes: [cases:escalate]
+    NotFound:
+      description: No such resource.
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            case:
+              value:
+                type: https://problems.support-platform.example/not-found
+                title: Resource not found
+                status: 404
+                detail: Case CS-99999 does not exist.
+                instance: /v1/cases/CS-99999
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+    Conflict:
+      description: |
+        The request conflicts with current state. Problem types:
+        `case-not-escalatable` (the case is resolved, closed or already escalated) and
+        `idempotency-key-in-use` (an earlier request with this key is still running).
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            already_escalated:
+              value:
+                type: https://problems.support-platform.example/case-not-escalatable
+                title: Case cannot be escalated in its current status
+                status: 409
+                detail: Case CS-10255 is already escalated.
+                instance: /v1/cases/CS-10255/escalate
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+            key_in_use:
+              value:
+                type: https://problems.support-platform.example/idempotency-key-in-use
+                title: A request with this idempotency key is still in progress
+                status: 409
+                detail: Wait for the first request to finish, then retry.
+                instance: /v1/cases/CS-10262/comments
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+                retry_after_seconds: 1
+    PreconditionFailed:
+      description: The case has changed since the `ETag` in `If-Match` was issued.
+      headers:
+        ETag: { $ref: '#/components/headers/ETag' }
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            stale:
+              value:
+                type: https://problems.support-platform.example/precondition-failed
+                title: The resource has changed
+                status: 412
+                detail: Case CS-10262 was modified after you read it. Fetch it again and retry.
+                instance: /v1/cases/CS-10262/escalate
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+    PayloadTooLarge:
+      description: The request body is larger than the API accepts.
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            too_large:
+              value:
+                type: https://problems.support-platform.example/payload-too-large
+                title: Request body too large
+                status: 413
+                detail: The request body must not exceed 16384 bytes.
+                instance: /v1/cases/CS-10262/comments
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+    Unprocessable:
+      description: |
+        The request is well-formed but cannot be carried out. Problem types:
+        `escalation-not-permitted` (the entitlement rules do not allow it) and
+        `idempotency-key-reused` (the key was already used for a different request).
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            not_permitted:
+              value:
+                type: https://problems.support-platform.example/escalation-not-permitted
+                title: Escalation is not permitted for this case
+                status: 422
+                detail: P3 cases can be escalated only for platinum and gold customers; this customer is silver.
+                instance: /v1/cases/CS-10281/escalate
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+            key_reused:
+              value:
+                type: https://problems.support-platform.example/idempotency-key-reused
+                title: Idempotency key already used for a different request
+                status: 422
+                detail: Use a new Idempotency-Key for a new request.
+                instance: /v1/cases/CS-10262/comments
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+    PreconditionRequired:
+      description: '`If-Match` is required for this operation.'
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            missing_if_match:
+              value:
+                type: https://problems.support-platform.example/precondition-required
+                title: Precondition required
+                status: 428
+                detail: Send If-Match with the ETag from GET /v1/cases/CS-10262.
+                instance: /v1/cases/CS-10262/escalate
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+    RateLimited:
+      description: The caller has exceeded its rate limit.
+      headers:
+        Retry-After: { $ref: '#/components/headers/Retry-After' }
+        RateLimit-Limit: { $ref: '#/components/headers/RateLimit-Limit' }
+        RateLimit-Remaining: { $ref: '#/components/headers/RateLimit-Remaining' }
+        RateLimit-Reset: { $ref: '#/components/headers/RateLimit-Reset' }
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            limited:
+              value:
+                type: https://problems.support-platform.example/rate-limit-exceeded
+                title: Rate limit exceeded
+                status: 429
+                detail: Limit of 60 requests per minute exceeded.
+                instance: /v1/cases
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+                retry_after_seconds: 12
+    InternalError:
+      description: An unexpected error. Nothing about the cause is disclosed; quote the correlation ID.
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            internal:
+              value:
+                type: https://problems.support-platform.example/internal-error
+                title: Internal server error
+                status: 500
+                detail: An unexpected error occurred. Quote the correlation ID when reporting it.
+                instance: /v1/cases
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+    UpstreamError:
+      description: An upstream system answered with something this API could not use.
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            bad_response:
+              value:
+                type: https://problems.support-platform.example/upstream-error
+                title: Upstream system returned an invalid response
+                status: 502
+                detail: The case system returned a response that could not be processed.
+                instance: /v1/cases
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+                upstream: case_system
+    UpstreamUnavailable:
+      description: A required upstream system is unavailable, after retries. Safe to retry later.
+      headers:
+        Retry-After: { $ref: '#/components/headers/Retry-After' }
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            unavailable:
+              value:
+                type: https://problems.support-platform.example/upstream-unavailable
+                title: Upstream system unavailable
+                status: 503
+                detail: The case system is unavailable. Try again later.
+                instance: /v1/cases
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+                upstream: case_system
+                retry_after_seconds: 15
+    UpstreamTimeout:
+      description: A required upstream system did not answer in time, after retries.
+      headers:
+        X-Correlation-Id: { $ref: '#/components/headers/X-Correlation-Id' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            timeout:
+              value:
+                type: https://problems.support-platform.example/upstream-timeout
+                title: Upstream system timed out
+                status: 504
+                detail: The case system did not respond in time.
+                instance: /v1/cases
+                correlation_id: 4d1f0a6e3b9c4c7e8f2a1b0c9d8e7f6a
+                upstream: case_system

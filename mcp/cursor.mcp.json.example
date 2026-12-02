@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "support-copilot": {
+      "command": "/ABS/PATH/TO/cust_entitlement_and_support/.venv/bin/python",
+      "args": ["-m", "support_copilot_mcp"],
+      "cwd": "/ABS/PATH/TO/cust_entitlement_and_support",
+      "env": {
+        "PYTHONPATH": "src:mcp",
+        "SUPPORT_COPILOT_USER_TOKEN": "paste output of: make -s token PERSONA=support AGENT=support-copilot"
+      }
+    }
+  }
+}

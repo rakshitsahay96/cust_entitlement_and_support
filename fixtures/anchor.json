@@ -1,0 +1,4 @@
+{
+  "now": "2026-11-27T12:00:00Z",
+  "note": "Every date in the fixture files is written relative to this instant. At start-up the mocks shift all dates by (current time - now), so ages and renewal windows stay the same on any run date. Tests pin the clock to this instant, which makes the shift zero."
+}

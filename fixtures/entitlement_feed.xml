@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<accounts>
+  <account id="ACC-007">
+    <tier>Platinum</tier>
+    <renewal>2027-01-15</renewal>
+  </account>
+  <account id="ACC-012">
+    <tier>Gold</tier>
+    <renewal>2027-08-10</renewal>
+  </account>
+  <account id="ACC-099">
+    <tier>Silver</tier>
+    <renewal>2027-03-01</renewal>
+  </account>
+</accounts>
